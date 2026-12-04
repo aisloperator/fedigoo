@@ -1348,9 +1348,14 @@ impl App {
     // ----- Link routing -----
 
     /// Handles a click on a link inside post or profile text.  Mentions and
-    /// hashtags open inside the app; other links open in the browser, except
+    /// hashtags open inside the app (hashtags from `html::to_markup` always
+    /// on the user's server); other links open in the browser, except
     /// links to posts/profiles on other instances, which are resolved first.
     pub fn activate_link(self: &Rc<Self>, uri: &str, status: Option<&Status>) {
+        if let Some(tag) = crate::html::hashtag_link(uri) {
+            pages::open_hashtag(self, tag);
+            return;
+        }
         if let Some(st) = status {
             if let Some(m) = st.mentions.iter().find(|m| m.url == uri) {
                 pages::open_profile_id(self, &m.id);

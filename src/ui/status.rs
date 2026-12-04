@@ -53,7 +53,55 @@ pub fn rich_label(app: &Rc<App>, html_text: &str, status: Option<&Status>) -> gt
         a.activate_link(uri, st.as_ref());
         glib::Propagation::Stop
     });
+    no_hashtag_menu(&l);
     l
+}
+
+/// Keeps GtkLabel's link menu (Open Link, Copy Link Address) off hashtags,
+/// whose targets are ours, not URLs: a right click or the menu keys over one
+/// do nothing.  `current_uri` is the link under the pointer, or the focused one.
+fn no_hashtag_menu(l: &gtk::Label) {
+    let on_hashtag = |l: &gtk::Label| {
+        l.current_uri()
+            .is_some_and(|u| html::hashtag_link(&u).is_some())
+    };
+    let press = gtk::EventControllerLegacy::new();
+    press.set_propagation_phase(gtk::PropagationPhase::Capture);
+    press.connect_event(glib::clone!(
+        #[weak]
+        l,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_, ev| {
+            let right = ev
+                .downcast_ref::<gdk::ButtonEvent>()
+                .is_some_and(|b| b.event_type() == gdk::EventType::ButtonPress && b.button() == 3);
+            if right && on_hashtag(&l) {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+    ));
+    l.add_controller(press);
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(glib::clone!(
+        #[weak]
+        l,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_, key, _, mods| {
+            let menu = key == gdk::Key::Menu
+                || (key == gdk::Key::F10 && mods.contains(gdk::ModifierType::SHIFT_MASK));
+            if menu && on_hashtag(&l) {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+    ));
+    l.add_controller(keys);
 }
 
 fn name_markup(acc: &Account) -> String {

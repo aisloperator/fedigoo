@@ -186,6 +186,12 @@ FediGoo: a Mastodon desktop client in Rust with GTK 4 (X11, optionally Wayland).
   Timeline switches the mode in `set_source`, since Explore's tabs share one Timeline.
 - Links in post HTML get `title` = their URL (`html::to_markup`), which GtkLabel shows
   as a hover tooltip. The title is itself markup, so it is escaped twice.
+- Hashtags are recognized by their link text ("#name", not all digits; the pure, tested
+  `html::hashtag_text`), whatever the `href` (the poster's server, or e.g. a Bluesky
+  search page for bridged posts): `to_markup` gives them the target
+  `fedigoo-hashtag:<name>` and no title, `App::activate_link` opens them on the user's
+  server, and `status::no_hashtag_menu` keeps GtkLabel's link menu off them (right
+  click, Shift+F10/Menu; it checks `Label::current_uri`).
 - Avatars, images and link-like targets (boosted-by line, timestamps, link cards,
   profile counts) that act on a single click get the link hand cursor:
   `set_cursor_from_name(Some("pointer"))` (the name GtkLabel uses over links).

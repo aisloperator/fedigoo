@@ -3,6 +3,40 @@
 
 use gtk::glib;
 
+/// The link target given to hashtags: they open in the app, on the user's
+/// own server, whatever URL the post's HTML gave them (often the poster's
+/// server, or a web search page for bridged posts).
+const HASHTAG_LINK: &str = "fedigoo-hashtag:";
+
+/// The tag name (without "#") if `uri` is a hashtag link made by `to_markup`.
+pub fn hashtag_link(uri: &str) -> Option<&str> {
+    uri.strip_prefix(HASHTAG_LINK).filter(|t| !t.is_empty())
+}
+
+/// The tag name if a link's text is a hashtag: "#" and a name of letters,
+/// digits, underscores and middle dots, not all digits (so "#40" isn't).
+fn hashtag_text(text: &str) -> Option<&str> {
+    let name = text.trim().strip_prefix('#')?;
+    let ok = name
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '_' || c == '·')
+        && !name.chars().all(|c| c.is_ascii_digit());
+    ok.then_some(name)
+}
+
+/// The decoded text of a link, from the tokens after its `<a>` up to its `</a>`.
+fn link_text(toks: &[Tok<'_>]) -> String {
+    let mut text = String::new();
+    for t in toks {
+        match t {
+            Tok::Text(s) => text.push_str(&decode_entities(s)),
+            Tok::Tag(name, _, _) if name == "a" => break,
+            Tok::Tag(..) => {}
+        }
+    }
+    text
+}
+
 fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
@@ -136,8 +170,9 @@ fn walk(html: &str, mut emit: impl FnMut(Ev<'_>)) {
     let mut in_link = false;
     let mut pending_ellipsis = false;
     let mut list_depth = 0usize;
-    for t in tokenize(html) {
-        match t {
+    let toks = tokenize(html);
+    for (i, t) in toks.iter().enumerate() {
+        match *t {
             Tok::Text(text) => {
                 if hidden > 0 {
                     continue;
@@ -148,7 +183,7 @@ fn walk(html: &str, mut emit: impl FnMut(Ev<'_>)) {
                     started = true;
                 }
             }
-            Tok::Tag(name, closing, raw) => match (name.as_str(), closing) {
+            Tok::Tag(ref name, closing, raw) => match (name.as_str(), closing) {
                 ("p", false) | ("blockquote", false) | ("pre", false) => {
                     if started {
                         emit(Ev::Newlines(2));
@@ -173,7 +208,11 @@ fn walk(html: &str, mut emit: impl FnMut(Ev<'_>)) {
                 }
                 ("a", false) => {
                     if let Some(href) = attr(raw, "href") {
-                        emit(Ev::LinkStart(href));
+                        let text = link_text(&toks[i + 1..]);
+                        emit(Ev::LinkStart(match hashtag_text(&text) {
+                            Some(tag) => format!("{HASHTAG_LINK}{tag}"),
+                            None => href,
+                        }));
                         in_link = true;
                     }
                 }
@@ -273,6 +312,12 @@ fn markup(html: &str, keep: usize) -> (String, bool) {
                 out.push('\n');
             }
         }
+        Ev::LinkStart(href) if hashtag_link(&href).is_some() => {
+            // No title: the target isn't a URL worth showing.
+            let href = glib::markup_escape_text(&href);
+            out.push_str(&format!("<a href=\"{href}\">"));
+            open.push("a");
+        }
         Ev::LinkStart(href) => {
             // GtkLabel shows a link's title as a tooltip, so hovering a
             // link shows where it goes, as in a browser.  The title is
@@ -353,6 +398,28 @@ mod tests {
             "Hi <a href=\"https://x.y/@bob\" title=\"https://x.y/@bob\">@bob</a> see <a href=\"https://example.com/very/long/path\" title=\"https://example.com/very/long/path\">example.com/very…</a>\n\na &amp; b\nc"
         );
         assert_eq!(to_text(h), "Hi @bob see example.com/very…\n\na & b\nc");
+    }
+
+    #[test]
+    fn hashtags_link_into_the_app() {
+        // Mastodon's markup, and a bridged post's search link: both become
+        // in-app links without a URL tooltip.
+        let h = r#"<p><a href="https://x.y/tags/Rust" class="mention hashtag" rel="tag">#<span>Rust</span></a> <a href="https://bsky.app/search?q=%23caf%C3%A9">#café</a></p>"#;
+        let m = to_markup(h);
+        assert_eq!(
+            m,
+            "<a href=\"fedigoo-hashtag:Rust\">#Rust</a> <a href=\"fedigoo-hashtag:café\">#café</a>"
+        );
+        assert_eq!(hashtag_link("fedigoo-hashtag:Rust"), Some("Rust"));
+        assert_eq!(hashtag_link("fedigoo-hashtag:"), None);
+        assert_eq!(hashtag_link("https://x.y/tags/Rust"), None);
+        // Not hashtags: issue numbers, spaces, other links.
+        assert_eq!(
+            to_markup(r#"<a href="https://g.h/i/40">#40</a> <a href="u">#a b</a>"#),
+            "<a href=\"https://g.h/i/40\" title=\"https://g.h/i/40\">#40</a> <a href=\"u\" title=\"u\">#a b</a>"
+        );
+        assert_eq!(hashtag_text("#snake_case·x2"), Some("snake_case·x2"));
+        assert_eq!(hashtag_text("#"), None);
     }
 
     #[test]
