@@ -1655,13 +1655,24 @@ pub fn edit_profile(app: &Rc<App>) {
         vb.append(&locked);
         vb.append(&bot);
         vb.append(&discoverable);
+        // Save failures (e.g. HTTP 422 "Note is too long") show here, with the
+        // dialog left open, so the edits aren't lost (#41).
+        let error = gtk::Label::new(None);
+        error.add_css_class("error");
+        error.set_wrap(true);
+        error.set_xalign(0.0);
+        error.set_selectable(true);
+        error.set_visible(false);
+        vb.append(&error);
         let (row, ok) = button_row(&win, "Save");
         vb.append(&row);
         let a2 = a.clone();
         ok.connect_clicked(glib::clone!(
             #[weak]
             win,
-            move |_| {
+            #[weak]
+            error,
+            move |ok| {
                 let buf = note.buffer();
                 let bool_s = |b: bool| {
                     if b {
@@ -1691,22 +1702,48 @@ pub fn edit_profile(app: &Rc<App>) {
                         v.text().to_string(),
                     ));
                 }
+                error.set_visible(false);
+                ok.set_sensitive(false);
+                ok.set_label("Saving…");
                 let api = a2.api();
                 let a3 = a2.clone();
-                a2.spawn(async move {
-                    let v = api
+                let generation = a2.generation();
+                let (win, error, ok) = (win.downgrade(), error.downgrade(), ok.downgrade());
+                glib::spawn_future_local(async move {
+                    let res = api
                         .request(
                             "PATCH",
                             "/api/v1/accounts/update_credentials",
                             &[],
                             Body::Form(form),
                         )
-                        .await?;
-                    *a3.me.borrow_mut() = Some(Account::from_json(&v.json));
-                    a3.toast("Profile saved");
-                    Ok(())
+                        .await;
+                    let open = win.upgrade().filter(|w| w.is_visible());
+                    match res {
+                        Ok(v) => {
+                            if a3.generation() == generation {
+                                *a3.me.borrow_mut() = Some(Account::from_json(&v.json));
+                            }
+                            if let Some(w) = open {
+                                w.close();
+                            }
+                            a3.toast("Profile saved");
+                        }
+                        Err(e) => {
+                            let msg = format!("Could not save the profile: {e}");
+                            match (open, error.upgrade(), ok.upgrade()) {
+                                (Some(_), Some(error), Some(ok)) => {
+                                    error.set_text(&msg);
+                                    error.set_visible(true);
+                                    ok.set_label("Save");
+                                    ok.set_sensitive(true);
+                                }
+                                // Closed while saving: nowhere else to say it.
+                                _ => a3.toast(&msg),
+                            }
+                        }
+                    }
                 });
-                win.close();
             }
         ));
         Ok(())
