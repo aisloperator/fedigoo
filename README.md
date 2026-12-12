@@ -15,7 +15,8 @@ No license is given.
 - Multiple accounts, with OAuth login, switching and logout (which revokes the token),
   from the current account's avatar in the header bar
 - Timelines: home, local, federated, hashtags, lists, trending posts, bookmarks and favorites
-- Notifications, mentions and private conversations
+- Notifications (favorites and boosts of the same post combined into one, naming
+  everyone), mentions and private conversations
 - Live updates over the streaming API, with an unread badge and a "new items" button
 - Posts: content warnings, sensitive-media covers, image viewer with alt text,
   link cards (right-click to open the link or copy it, also as Markdown), polls

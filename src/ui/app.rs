@@ -131,6 +131,9 @@ pub struct App {
     posts: RefCell<Vec<(glib::WeakRef<gtk::Widget>, Vec<(String, String)>)>>,
     /// Size at which `posts` is next pruned of dead widgets.
     posts_cap: Cell<usize>,
+    /// Parts of a post widget about one account (in a combined
+    /// notification), hidden by themselves rather than with their row.
+    parts: RefCell<Vec<(glib::WeakRef<gtk::Widget>, Vec<(String, String)>)>>,
     stream: RefCell<Option<soup::WebsocketConnection>>,
     /// Labels showing the zoom level (in the main menu), updated on change.
     zoom_labels: RefCell<Vec<glib::WeakRef<gtk::Label>>>,
@@ -337,6 +340,7 @@ impl App {
             hidden: RefCell::default(),
             posts: RefCell::new(Vec::new()),
             posts_cap: Cell::new(256),
+            parts: RefCell::new(Vec::new()),
             stream: RefCell::new(None),
             zoom_labels: RefCell::new(Vec::new()),
             generation: Cell::new(0),
@@ -1598,6 +1602,31 @@ impl App {
         posts.push((w.downgrade(), who));
     }
 
+    /// Registers part of a post widget about one account (`who`), such as
+    /// one liker's line in a combined notification: blocking or muting them
+    /// hides just this part, not the whole row.
+    pub fn track_part(&self, w: &gtk::Widget, who: Vec<(String, String)>) {
+        if self.hidden.borrow().hides_any(&who) {
+            w.set_visible(false);
+        }
+        let mut parts = self.parts.borrow_mut();
+        if parts.len() % 256 == 255 {
+            parts.retain(|(w, _)| w.upgrade().is_some());
+        }
+        parts.push((w.downgrade(), who));
+    }
+
+    /// Whether any of these accounts is blocked or muted.
+    pub fn hides_any(&self, who: &[(String, String)]) -> bool {
+        self.hidden.borrow().hides_any(who)
+    }
+
+    /// The newest notification the user has seen, as far as this app knows
+    /// (the server's marker, or newer), or "" if not known yet.
+    pub fn notifications_read_marker(&self) -> String {
+        self.read_marker.borrow().clone()
+    }
+
     /// Updates the blocked/muted set (after the server has accepted the
     /// change) and hides or re-shows posts in every open view to match.
     pub fn change_hidden(&self, f: impl FnOnce(&mut model::Hidden)) {
@@ -1606,6 +1635,11 @@ impl App {
         for (w, who) in self.posts.borrow().iter() {
             if let Some(w) = w.upgrade() {
                 set_post_hidden(&w, hidden.hides_any(who));
+            }
+        }
+        for (w, who) in self.parts.borrow().iter() {
+            if let Some(w) = w.upgrade() {
+                w.set_visible(!hidden.hides_any(who));
             }
         }
     }

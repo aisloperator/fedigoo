@@ -3,9 +3,10 @@
 use super::{account, app::App, pages, status};
 use crate::api::Body;
 use crate::json::Value;
-use crate::model::{Account, Notification, Status, Tag};
+use crate::model::{self, Account, Notification, Status, Tag};
 use gtk::{glib, prelude::*};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 #[derive(Clone, Debug)]
@@ -139,6 +140,12 @@ pub struct Timeline {
     /// Status ids shown by each row, for live deletes and edits.
     rows: RefCell<Vec<(Vec<String>, gtk::ListBoxRow)>>,
     activations: RefCell<Vec<(gtk::ListBoxRow, Rc<dyn Fn()>)>>,
+    /// Combined favorite/boost notifications (#46), by
+    /// `model::notification_group_key`: their row and items, newest first.
+    groups: RefCell<HashMap<String, (gtk::ListBoxRow, Vec<Value>)>>,
+    /// The notifications read marker when the list was loaded: newer ones
+    /// are grouped apart from ones already seen.
+    group_floor: RefCell<String>,
 }
 
 impl Timeline {
@@ -214,6 +221,8 @@ impl Timeline {
             pending: RefCell::new(Vec::new()),
             rows: RefCell::new(Vec::new()),
             activations: RefCell::new(Vec::new()),
+            groups: RefCell::new(HashMap::new()),
+            group_floor: RefCell::new(String::new()),
         });
 
         let w = Rc::downgrade(&tl);
@@ -269,6 +278,8 @@ impl Timeline {
         self.list.remove_all();
         self.rows.borrow_mut().clear();
         self.activations.borrow_mut().clear();
+        self.groups.borrow_mut().clear();
+        *self.group_floor.borrow_mut() = self.app.notifications_read_marker();
         self.pending.borrow_mut().clear();
         self.new_btn.set_visible(false);
         *self.next.borrow_mut() = None;
@@ -424,7 +435,41 @@ impl Timeline {
         })
     }
 
+    /// Adds a favorite or boost notification to the row of others of its
+    /// kind about the same post, if there is one, rebuilding it; a newer one
+    /// moves it to the top. Returns the key to start a group under if not.
+    fn join_group(&self, item: &Value, at_top: bool) -> Result<(), Option<String>> {
+        if !matches!(*self.source.borrow(), Source::Notifications(_)) {
+            return Err(None);
+        }
+        let n = Notification::from_json(item);
+        let Some(key) = model::notification_group_key(&n, &self.group_floor.borrow()) else {
+            return Err(None);
+        };
+        let mut groups = self.groups.borrow_mut();
+        let Some((row, items)) = groups.get_mut(&key) else {
+            return Err(Some(key));
+        };
+        if items.iter().any(|i| i["id"].str() == n.id) {
+            return Ok(());
+        }
+        if at_top {
+            items.insert(0, item.clone());
+            self.list.remove(row);
+            self.list.prepend(row);
+        } else {
+            items.push(item.clone());
+        }
+        let ns: Vec<Notification> = items.iter().map(Notification::from_json).collect();
+        row.set_child(Some(&status::notification_group(&self.app, &ns)));
+        Ok(())
+    }
+
     fn append_item(&self, item: &Value, at_top: bool) {
+        let key = match self.join_group(item, at_top) {
+            Ok(()) => return,
+            Err(key) => key,
+        };
         let Some((w, ids, act)) = self.make_row(item) else {
             return;
         };
@@ -441,6 +486,11 @@ impl Timeline {
         }
         if let Some(f) = act {
             self.activations.borrow_mut().push((row.clone(), f));
+        }
+        if let Some(key) = key {
+            self.groups
+                .borrow_mut()
+                .insert(key, (row.clone(), vec![item.clone()]));
         }
         self.rows.borrow_mut().push((ids, row));
     }
@@ -551,6 +601,10 @@ impl Timeline {
                 true
             }
         });
+        let rows = self.rows.borrow();
+        self.groups
+            .borrow_mut()
+            .retain(|_, (row, _)| rows.iter().any(|(_, r)| r == row));
     }
 }
 

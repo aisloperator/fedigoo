@@ -42,6 +42,12 @@ list.timeline > row {
   margin-left: 20px;
 }
 
+/* The accounts of a combined favorite or boost notification (#46), under
+   its header line, in line with the post excerpt. */
+.notification-accounts {
+  padding-left: 30px;
+}
+
 .boost-line {
   margin-bottom: 2px;
 }

@@ -427,6 +427,7 @@ impl Status {
 
 #[derive(Clone, Debug, Default)]
 pub struct Notification {
+    pub id: String,
     pub kind: String,
     pub created_at: String,
     pub account: Account,
@@ -436,6 +437,7 @@ pub struct Notification {
 impl Notification {
     pub fn from_json(v: &Value) -> Notification {
         Notification {
+            id: s(&v["id"]),
             kind: s(&v["type"]),
             created_at: s(&v["created_at"]),
             account: Account::from_json(&v["account"]),
@@ -493,6 +495,24 @@ impl Tag {
                 .sum(),
         }
     }
+}
+
+/// The key under which favorite and boost notifications about the same post
+/// are shown as one (#46): their type and post, so favorites and boosts stay
+/// apart, and whether the notification is newer than `floor` (the read
+/// marker when the list was loaded), so that new ones don't merge into ones
+/// already seen. None for other notifications.
+pub fn notification_group_key(n: &Notification, floor: &str) -> Option<String> {
+    let st = n.status.as_ref()?;
+    if !matches!(n.kind.as_str(), "favourite" | "reblog") {
+        return None;
+    }
+    let age = if id_newer(&n.id, floor) {
+        "new"
+    } else {
+        "seen"
+    };
+    Some(format!("{age}:{}:{}", n.kind, st.id))
 }
 
 /// Whether item id `a` is newer than `b`.  Mastodon ids are decimal numbers
@@ -831,6 +851,63 @@ mod tests {
         assert_eq!(m(r#"{"small":{"width":400,"height":200}}"#), 2.0);
         assert_eq!(m(r#"{"original":{"aspect":0.5}}"#), 0.5);
         assert_eq!(m("null"), 0.0);
+    }
+
+    #[test]
+    fn notification_groups() {
+        let n = |id: &str, kind: &str, post: Option<&str>| Notification {
+            id: id.into(),
+            kind: kind.into(),
+            status: post.map(|p| Status {
+                id: p.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // The issue's example, newest first: liked-A, liked-A, boosted-A,
+        // liked-B, liked-A, liked-B make three groups.
+        let events = [
+            n("16", "favourite", Some("A")),
+            n("15", "favourite", Some("A")),
+            n("14", "reblog", Some("A")),
+            n("13", "favourite", Some("B")),
+            n("12", "favourite", Some("A")),
+            n("11", "favourite", Some("B")),
+        ];
+        let keys: Vec<String> = events
+            .iter()
+            .map(|e| notification_group_key(e, "10").unwrap())
+            .collect();
+        let mut groups: Vec<(&String, usize)> = Vec::new();
+        for k in &keys {
+            match groups.iter_mut().find(|(g, _)| *g == k) {
+                Some((_, count)) => *count += 1,
+                None => groups.push((k, 1)),
+            }
+        }
+        let sizes: Vec<usize> = groups.iter().map(|(_, c)| *c).collect();
+        assert_eq!(sizes, [3, 1, 2]);
+        // Ones already seen (at or before the marker) don't join new ones.
+        assert_ne!(
+            notification_group_key(&n("10", "favourite", Some("A")), "10"),
+            notification_group_key(&n("11", "favourite", Some("A")), "10")
+        );
+        assert_eq!(
+            notification_group_key(&n("9", "favourite", Some("A")), "10"),
+            notification_group_key(&n("3", "favourite", Some("A")), "10")
+        );
+        // Without a marker, everything is new.
+        assert!(
+            notification_group_key(&n("3", "reblog", Some("A")), "")
+                .unwrap()
+                .starts_with("new:")
+        );
+        // Other kinds, and notifications without a post, stay alone.
+        assert_eq!(
+            notification_group_key(&n("5", "mention", Some("A")), ""),
+            None
+        );
+        assert_eq!(notification_group_key(&n("5", "follow", None), ""), None);
     }
 
     #[test]

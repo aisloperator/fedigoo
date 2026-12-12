@@ -179,6 +179,14 @@ FediGoo: a Mastodon desktop client in Rust with GTK 4 (X11, optionally Wayland).
   notification on the (all-types) Notifications page moves that marker
   (`App::notifications_seen`, via `Timeline::seen`), only forward (`model::id_newer`);
   Mentions doesn't, since it skips other types.
+- Favorite and boost notifications about the same post are shown as one row
+  (#46), even with other notifications between them: `Timeline::join_group` keys
+  them by the pure, tested `model::notification_group_key` (type, post, and
+  whether newer than the read marker at load, `group_floor`, so new ones don't
+  merge into seen ones), rebuilds the row with `status::notification_group` and
+  moves it to the top when a newer one joins. It names every account, or shows a
+  flow of avatars over `NAME_ACCOUNTS_UP_TO`. Each account's part registers with
+  `App::track_part`, so blocking one hides only their line, not the row.
 - Filters are applied by the client, as the API says: `Status::filter_match()` gives
   `FilterMatch::Hide` (any "hide" result, in the post or the boosted post) or `Warn`
   (also for "blur" and unknown actions). `status::build`/`notification` return a hidden,

@@ -1216,21 +1216,7 @@ fn notification_widget(app: &Rc<App>, n: Notification) -> gtk::Widget {
     b.append(&header_line(app, icon, &n.account, verb, &n.created_at));
     match (&n.status, n.kind.as_str()) {
         (Some(st), _) => {
-            let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            body.set_margin_start(30);
-            let text = if st.spoiler_text.is_empty() {
-                html::to_text(&st.content_html)
-            } else {
-                format!("CW: {}", st.spoiler_text)
-            };
-            let l = gtk::Label::new(Some(&text));
-            l.set_wrap(true);
-            l.set_wrap_mode(pango::WrapMode::WordChar);
-            l.set_lines(4);
-            l.set_ellipsize(pango::EllipsizeMode::End);
-            l.set_xalign(0.0);
-            l.add_css_class("dim-label");
-            body.append(&l);
+            let body = post_excerpt(st);
             if let Some(p) = &st.poll
                 && n.kind == "poll"
             {
@@ -1246,6 +1232,126 @@ fn notification_widget(app: &Rc<App>, n: Notification) -> gtk::Widget {
         }
         _ => {}
     }
+    b.upcast()
+}
+
+/// The start of the post a notification is about, dimmed: its text, or its
+/// content warning.
+fn post_excerpt(st: &Status) -> gtk::Box {
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    body.set_margin_start(30);
+    let text = if st.spoiler_text.is_empty() {
+        html::to_text(&st.content_html)
+    } else {
+        format!("CW: {}", st.spoiler_text)
+    };
+    let l = gtk::Label::new(Some(&text));
+    l.set_wrap(true);
+    l.set_wrap_mode(pango::WrapMode::WordChar);
+    l.set_lines(4);
+    l.set_ellipsize(pango::EllipsizeMode::End);
+    l.set_xalign(0.0);
+    l.add_css_class("dim-label");
+    body.append(&l);
+    body
+}
+
+/// Up to this many accounts, a combined notification names each one; more
+/// get a flow of avatars.
+const NAME_ACCOUNTS_UP_TO: usize = 24;
+
+/// Favorite or boost notifications (`ns`, newest first, all of one kind)
+/// about the same post, shown as one (#46): every account with its name,
+/// avatar and time, or a wrapping flow of avatars for more than
+/// `NAME_ACCOUNTS_UP_TO`. Blocking or muting one of them hides just their
+/// part.
+pub fn notification_group(app: &Rc<App>, ns: &[Notification]) -> gtk::Widget {
+    let shown: Vec<&Notification> = ns
+        .iter()
+        .filter(|n| !app.hides_any(&[(n.account.id.clone(), n.account.acct.clone())]))
+        .collect();
+    let (Some(first), Some(st)) = (shown.first(), ns.first().and_then(|n| n.status.as_ref()))
+    else {
+        // All blocked: as `notification` would for each.
+        return ns
+            .first()
+            .map(|n| notification(app, n.clone()))
+            .unwrap_or_else(|| gtk::Box::new(gtk::Orientation::Vertical, 0).upcast());
+    };
+    if shown.len() == 1 || matches!(st.filter_match(), Some(model::FilterMatch::Hide(_))) {
+        return notification(app, (*first).clone());
+    }
+    let (icon, verb) = if first.kind == "reblog" {
+        ("media-playlist-repeat-symbolic", "boosted your post")
+    } else {
+        ("starred-symbolic", "favorited your post")
+    };
+    let b = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    b.add_css_class("status");
+    b.add_css_class("notification");
+
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    header.add_css_class("notification-line");
+    let i = gtk::Image::from_icon_name(icon);
+    i.add_css_class("accent");
+    header.append(&i);
+    let l = gtk::Label::new(Some(&format!("{} people {verb}", shown.len())));
+    l.add_css_class("heading");
+    l.set_xalign(0.0);
+    l.set_hexpand(true);
+    header.append(&l);
+    let t = gtk::Label::new(Some(&util::relative_time(&first.created_at)));
+    t.set_tooltip_text(Some(&util::absolute_time(&first.created_at)));
+    t.add_css_class("dim-label");
+    header.append(&t);
+    b.append(&header);
+
+    let who = |n: &Notification| vec![(n.account.id.clone(), n.account.acct.clone())];
+    if shown.len() <= NAME_ACCOUNTS_UP_TO {
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        list.add_css_class("notification-accounts");
+        for n in &shown {
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            line.add_css_class("notification-line");
+            line.append(&avatar_button(app, &n.account, 24));
+            let name = gtk::Label::new(None);
+            name.set_markup(&format!(
+                "{} <span alpha='60%'>@{}</span>",
+                name_markup(&n.account),
+                glib::markup_escape_text(&n.account.acct)
+            ));
+            name.set_ellipsize(pango::EllipsizeMode::End);
+            name.set_xalign(0.0);
+            name.set_hexpand(true);
+            line.append(&name);
+            let t = gtk::Label::new(Some(&util::relative_time(&n.created_at)));
+            t.set_tooltip_text(Some(&util::absolute_time(&n.created_at)));
+            t.add_css_class("dim-label");
+            line.append(&t);
+            list.append(&line);
+            app.track_part(line.upcast_ref(), who(n));
+        }
+        b.append(&list);
+    } else {
+        let flow = gtk::FlowBox::new();
+        flow.set_selection_mode(gtk::SelectionMode::None);
+        flow.set_max_children_per_line(64);
+        flow.set_column_spacing(2);
+        flow.set_row_spacing(2);
+        flow.add_css_class("notification-accounts");
+        for n in &shown {
+            let av = avatar_button(app, &n.account, 32);
+            av.set_tooltip_text(Some(&format!("{} @{}", n.account.name(), n.account.acct)));
+            flow.append(&av);
+            if let Some(child) = av.parent() {
+                app.track_part(&child, who(n));
+            }
+        }
+        b.append(&flow);
+    }
+    b.append(&post_excerpt(st));
+    // The row hides with its post's author (the user) like a single one.
+    app.track_post(b.upcast_ref(), model::status_accounts(st));
     b.upcast()
 }
 
