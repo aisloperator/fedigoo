@@ -1,5 +1,6 @@
 //! Typed views of the Mastodon API entities that the UI works with.
 
+use crate::html;
 use crate::json::Value;
 use std::collections::HashSet;
 
@@ -200,26 +201,11 @@ impl Card {
     pub fn markdown_link(&self) -> String {
         let title = self.title.split_whitespace().collect::<Vec<_>>().join(" ");
         let title = if title.is_empty() { &self.url } else { &title };
-        let mut text = String::new();
-        for c in title.chars() {
-            if matches!(c, '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '>') {
-                text.push('\\');
-            }
-            text.push(c);
-        }
-        let mut dest = String::new();
-        for c in self.url.chars() {
-            match c {
-                ' ' => dest.push_str("%20"),
-                '(' => dest.push_str("%28"),
-                ')' => dest.push_str("%29"),
-                '<' => dest.push_str("%3C"),
-                '>' => dest.push_str("%3E"),
-                c if c.is_whitespace() => {}
-                c => dest.push(c),
-            }
-        }
-        format!("[{text}]({dest})")
+        format!(
+            "[{}]({})",
+            html::markdown_escape(title),
+            html::markdown_dest(&self.url)
+        )
     }
 }
 
@@ -370,6 +356,72 @@ impl Status {
 
     pub fn link(&self) -> String {
         self.url.clone().unwrap_or_else(|| self.uri.clone())
+    }
+
+    /// The post as Markdown, to paste elsewhere (#45): first a link to it
+    /// naming the author (with the full @user@server; `home` is the user's
+    /// server, which local accounts' `acct` leaves out) and the time in UTC,
+    /// then the content warning, the text, the poll's options and each
+    /// attachment with its description. No counts.
+    pub fn markdown(&self, home: &str) -> String {
+        let acct = if self.account.acct.contains('@') {
+            self.account.acct.clone()
+        } else {
+            format!("{}@{home}", self.account.acct)
+        };
+        let title = [
+            self.account
+                .name()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            format!("@{acct}"),
+            crate::util::utc_minute(&self.created_at),
+        ]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+        let mut parts = vec![format!(
+            "[{}]({})",
+            html::markdown_escape(&title),
+            html::markdown_dest(&self.link())
+        )];
+        if !self.spoiler_text.trim().is_empty() {
+            parts.push(format!(
+                "Content warning: {}",
+                html::markdown_text(&self.spoiler_text)
+            ));
+        }
+        let text = html::to_markdown(&self.content_html);
+        if !text.is_empty() {
+            parts.push(text);
+        }
+        if let Some(poll) = &self.poll {
+            let options: Vec<String> = poll
+                .options
+                .iter()
+                .map(|o| format!("- {}", html::markdown_text(&o.title)))
+                .collect();
+            parts.push(options.join("\n"));
+        }
+        for m in &self.media {
+            let kind = match m.kind.as_str() {
+                "image" => "Image",
+                "gifv" => "GIF",
+                "video" => "Video",
+                "audio" => "Audio",
+                _ => "Attachment",
+            };
+            let link = format!("[{kind}]({})", html::markdown_dest(&m.url));
+            let alt = m.description.as_deref().unwrap_or("").trim();
+            parts.push(if alt.is_empty() {
+                format!("{link} (no description)")
+            } else {
+                format!("{link}: {}", html::markdown_text(alt))
+            });
+        }
+        parts.join("\n\n")
     }
 }
 
@@ -779,6 +831,77 @@ mod tests {
         assert_eq!(m(r#"{"small":{"width":400,"height":200}}"#), 2.0);
         assert_eq!(m(r#"{"original":{"aspect":0.5}}"#), 0.5);
         assert_eq!(m("null"), 0.0);
+    }
+
+    #[test]
+    fn status_markdown() {
+        let st = Status {
+            url: Some("https://example.social/@exampleuser/123456789".into()),
+            created_at: "2026-12-25T23:59:41.000Z".into(),
+            account: Account {
+                acct: "exampleuser@mastodon.social".into(),
+                display_name: "Jane Smith".into(),
+                ..Default::default()
+            },
+            content_html: "<p>Look at <i>this</i>!</p>".into(),
+            replies_count: 5,
+            favourites_count: 9,
+            media: vec![
+                Media {
+                    kind: "image".into(),
+                    url: "https://files.x/a.png".into(),
+                    description: Some("A cat\non a mat_".into()),
+                    ..Default::default()
+                },
+                Media {
+                    kind: "gifv".into(),
+                    url: "https://files.x/b.mp4".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            st.markdown("home.example"),
+            "[Jane Smith @exampleuser@mastodon.social 2026-12-25T23:59Z](https://example.social/@exampleuser/123456789)\n\n\
+             Look at *this*!\n\n\
+             [Image](https://files.x/a.png): A cat  \non a mat\\_\n\n\
+             [GIF](https://files.x/b.mp4) (no description)"
+        );
+        // A local account (no server in acct), no display name, a content
+        // warning and a poll; the URL falls back to the URI.
+        let st = Status {
+            uri: "https://home.example/users/bob/statuses/1".into(),
+            created_at: "2026-01-02T03:04:05.000+02:00".into(),
+            account: Account {
+                acct: "bob".into(),
+                username: "bob".into(),
+                ..Default::default()
+            },
+            spoiler_text: "food *spoilers*".into(),
+            content_html: "<p>Which?</p>".into(),
+            poll: Some(Poll {
+                options: vec![
+                    PollOption {
+                        title: "Tea".into(),
+                        votes: 3,
+                    },
+                    PollOption {
+                        title: "#coffee".into(),
+                        votes: 4,
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            st.markdown("home.example"),
+            "[bob @bob@home.example 2026-01-02T01:04Z](https://home.example/users/bob/statuses/1)\n\n\
+             Content warning: food \\*spoilers\\*\n\n\
+             Which?\n\n\
+             - Tea\n- \\#coffee"
+        );
     }
 
     #[test]

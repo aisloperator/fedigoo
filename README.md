@@ -23,7 +23,7 @@ No license is given.
   (over 600 characters) show only their start, with "Show more", except as the
   post a thread is opened on
 - Actions: reply, boost, favorite, bookmark, edit, delete, delete & re-draft,
-  pin, mute conversation, copy link or text, report
+  pin, mute conversation, copy link, text or the whole post as Markdown, report
 - Composer: character counter using the instance limit, content warning,
   visibility, language, media (file picker or paste) with alt text, uploaded
   only when you post, polls, and Ctrl+Enter to send; if the server is slow or down, it shows that and

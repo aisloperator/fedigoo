@@ -244,6 +244,12 @@ FediGoo: a Mastodon desktop client in Rust with GTK 4 (X11, optionally Wayland).
   spelling and must not change: API paths and JSON fields (`/favourite`,
   `favourited`, `favourites_count`, notification type `favourite`), and our icon names
   (`fedigoo-favourite`) and Rust identifiers (`Root::Favourites`).
+- "Copy post as Markdown" in a post's ⋮ menu (#45) copies the pure, tested
+  `Status::markdown`: a link line (name, full @user@server, UTC time), content
+  warning, text (`html::to_markdown`), poll options, and attachments with their alt
+  text; no counts, and only that post, not its thread. Markdown escaping and link
+  destinations go through `html::markdown_escape`/`markdown_text`/`markdown_dest`
+  (also used by `Card::markdown_link`).
 - Custom emoji shortcodes render as text; video/audio open externally.
 
 ## Visual testing without a display

@@ -668,6 +668,12 @@ fn more_menu(
     let a = app.clone();
     let text = html::to_text(&s.content_html);
     item("Copy text", Box::new(move || a.copy_text(&text)));
+    let a = app.clone();
+    let st = state.clone();
+    item(
+        "Copy post as Markdown",
+        Box::new(move || a.copy_text(&st.borrow().markdown(&a.api().host))),
+    );
 
     if s.language.is_some() && !mine {
         let a = app.clone();

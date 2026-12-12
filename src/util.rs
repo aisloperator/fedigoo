@@ -37,6 +37,16 @@ pub fn absolute_time(iso: &str) -> String {
         .unwrap_or_default()
 }
 
+/// `iso` in UTC to the minute, e.g. "2026-12-25T23:59Z"; empty if it
+/// doesn't parse.
+pub fn utc_minute(iso: &str) -> String {
+    parse_time(iso)
+        .and_then(|t| t.to_utc().ok())
+        .and_then(|t| t.format("%Y-%m-%dT%H:%MZ").ok())
+        .map(|s| s.to_string())
+        .unwrap_or_default()
+}
+
 /// Remaining time until `iso`, e.g. "2 hours left"; "closed" when past.
 pub fn time_left(iso: &str) -> String {
     let (Some(t), Ok(now)) = (parse_time(iso), glib::DateTime::now_utc()) else {
@@ -104,6 +114,13 @@ pub fn visibility_label(vis: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utc_minutes() {
+        assert_eq!(utc_minute("2026-12-25T23:59:59.999Z"), "2026-12-25T23:59Z");
+        assert_eq!(utc_minute("2026-12-26T01:00:00+02:00"), "2026-12-25T23:00Z");
+        assert_eq!(utc_minute("nonsense"), "");
+    }
 
     #[test]
     fn lengths() {

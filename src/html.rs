@@ -361,6 +361,131 @@ fn markup(html: &str, keep: usize) -> (String, bool) {
     (out, cut)
 }
 
+/// `text` with a backslash before each character that Markdown could take
+/// as inline syntax.
+pub fn markdown_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '~') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Escapes what would make the start of a Markdown line a heading, list
+/// item, quote or rule (`markdown_escape` has already done `>`).
+fn markdown_line_start(line: &str) -> String {
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    let rest = &line[digits..];
+    if digits > 0
+        && (rest.starts_with(". ") || rest.starts_with(") ") || rest == "." || rest == ")")
+    {
+        return format!("{}\\{}", &line[..digits], rest);
+    }
+    match line.chars().next() {
+        Some('#' | '-' | '+' | '=' | '|') => format!("\\{line}"),
+        _ => line.to_string(),
+    }
+}
+
+/// Plain text (e.g. alt text) as Markdown: escaped, with its line breaks
+/// kept as hard breaks.
+pub fn markdown_text(text: &str) -> String {
+    text.trim()
+        .lines()
+        .map(|l| markdown_line_start(&markdown_escape(l.trim_end())))
+        .collect::<Vec<_>>()
+        .join("  \n")
+}
+
+/// A URL as a Markdown link destination: spaces, parentheses and angle
+/// brackets percent-encoded, so that the destination ends where it should;
+/// other whitespace dropped.
+pub fn markdown_dest(url: &str) -> String {
+    let mut dest = String::new();
+    for c in url.chars() {
+        match c {
+            ' ' => dest.push_str("%20"),
+            '(' => dest.push_str("%28"),
+            ')' => dest.push_str("%29"),
+            '<' => dest.push_str("%3C"),
+            '>' => dest.push_str("%3E"),
+            c if c.is_whitespace() => {}
+            c => dest.push(c),
+        }
+    }
+    dest
+}
+
+/// Post HTML as Markdown: paragraphs, hard line breaks (two spaces),
+/// emphasis, code, strike-through and links. A link showing its own URL
+/// (Mastodon shortens the text of those) becomes an autolink with the whole
+/// URL; hashtags stay plain text, since their link may go anywhere.
+pub fn to_markdown(html: &str) -> String {
+    let mut out = String::new();
+    // An open link: where its text starts in `out`, its text unescaped, and
+    // its target.
+    let mut link: Option<(usize, String, String)> = None;
+    let mut line_start = true;
+    walk(html, |ev| match ev {
+        Ev::Text(t) => {
+            if let Some((_, raw, _)) = &mut link {
+                raw.push_str(t);
+            }
+            let escaped = markdown_escape(t);
+            if line_start {
+                let trimmed = escaped.trim_start();
+                out.push_str(&markdown_line_start(trimmed));
+                line_start = trimmed.is_empty();
+            } else {
+                out.push_str(&escaped);
+            }
+        }
+        Ev::Newlines(n) => {
+            let have = out.chars().rev().take_while(|&c| c == '\n').count();
+            if have == 0 && n == 1 {
+                out.push_str("  \n");
+            } else if n.max(have) >= 2 && have < 2 {
+                // A paragraph break: drop a hard break before it.
+                while out.ends_with(' ') || out.ends_with('\n') {
+                    out.pop();
+                }
+                out.push_str("\n\n");
+            }
+            line_start = true;
+        }
+        Ev::LinkStart(href) if hashtag_link(&href).is_some() => {}
+        Ev::LinkStart(href) => link = Some((out.len(), String::new(), href)),
+        Ev::LinkEnd => {
+            let Some((start, raw, href)) = link.take() else {
+                return;
+            };
+            let shown = raw.trim().trim_end_matches('…');
+            let bare = href.split_once("://").map_or(href.as_str(), |(_, r)| r);
+            if !shown.is_empty() && (href.starts_with(shown) || bare.starts_with(shown)) {
+                out.truncate(start);
+                out.push_str(&format!("<{}>", markdown_dest(&href)));
+            } else if out.len() > start {
+                out.insert(start, '[');
+                out.push_str(&format!("]({})", markdown_dest(&href)));
+            }
+        }
+        Ev::Open(t) | Ev::Close(t) => {
+            out.push_str(match t {
+                "b" => "**",
+                "i" => "*",
+                "tt" => "`",
+                "s" => "~~",
+                _ => "",
+            });
+            line_start = false;
+        }
+    });
+    out.trim().to_string()
+}
+
 pub fn to_text(html: &str) -> String {
     let mut out = String::new();
     walk(html, |ev| match ev {
@@ -420,6 +545,33 @@ mod tests {
         );
         assert_eq!(hashtag_text("#snake_case·x2"), Some("snake_case·x2"));
         assert_eq!(hashtag_text("#"), None);
+    }
+
+    #[test]
+    fn markdown_from_post_html() {
+        let h = r#"<p>Hi <span class="h-card"><a href="https://x.y/@bob" class="u-url mention">@<span>bob</span></a></span> see <a href="https://example.com/very/long/path" rel="nofollow"><span class="invisible">https://</span><span class="ellipsis">example.com/very</span><span class="invisible">/long/path</span></a></p><p>a &amp; <b>b</b><br>c_d *e* <a href="https://x.y/tags/Rust" class="mention hashtag" rel="tag">#<span>Rust</span></a></p>"#;
+        assert_eq!(
+            to_markdown(h),
+            "Hi [@bob](https://x.y/@bob) see <https://example.com/very/long/path>\n\n\
+             a & **b**  \nc\\_d \\*e\\* #Rust"
+        );
+        // Line starts that Markdown would take as structure.
+        assert_eq!(
+            to_markdown("<p>#1 thing</p><p>- not a list<br>2. nor this<br>+ this</p>"),
+            "\\#1 thing\n\n\\- not a list  \n2\\. nor this  \n\\+ this"
+        );
+        // Code, strike-through, a link with other text, a ")" in its URL.
+        assert_eq!(
+            to_markdown(
+                r#"<p><code>x</code> <del>y</del> <a href="https://e.x/a_(b)">the [doc]</a></p>"#
+            ),
+            "`x` ~~y~~ [the \\[doc\\]](https://e.x/a_%28b%29)"
+        );
+        assert_eq!(markdown_text("  one\n> two \n "), "one  \n\\> two");
+        assert_eq!(
+            markdown_dest("https://e.x/a b<c>"),
+            "https://e.x/a%20b%3Cc%3E"
+        );
     }
 
     #[test]
