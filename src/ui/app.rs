@@ -123,6 +123,7 @@ pub struct App {
     toast_label: gtk::Label,
     live: RefCell<Vec<std::rc::Weak<Timeline>>>,
     threads: RefCell<Vec<std::rc::Weak<pages::ThreadView>>>,
+    profiles: RefCell<Vec<std::rc::Weak<pages::ProfileView>>>,
     /// Accounts and domains blocked or muted this session.
     hidden: RefCell<model::Hidden>,
     /// Every post widget built, with the (id, acct) of the accounts it
@@ -332,6 +333,7 @@ impl App {
             toast_label,
             live: RefCell::new(Vec::new()),
             threads: RefCell::new(Vec::new()),
+            profiles: RefCell::new(Vec::new()),
             hidden: RefCell::default(),
             posts: RefCell::new(Vec::new()),
             posts_cap: Cell::new(256),
@@ -1238,11 +1240,28 @@ impl App {
     }
 
     pub fn push_timeline(&self, title: &str, tl: Rc<Timeline>) {
+        let t = tl.clone();
+        self.push_timeline_with_refresh(title, tl, Rc::new(move || t.reload()));
+    }
+
+    /// Pushes a timeline page whose Reload does more than reload the
+    /// timeline (e.g. a profile's header too).
+    pub fn push_timeline_with_refresh(&self, title: &str, tl: Rc<Timeline>, refresh: Rc<dyn Fn()>) {
         self.live.borrow_mut().retain(|w| w.strong_count() > 0);
         self.live.borrow_mut().push(Rc::downgrade(&tl));
         let w = tl.widget();
-        let t = tl.clone();
-        self.push(title, w, Some(tl), Some(Rc::new(move || t.reload())));
+        self.push(title, w, Some(tl), Some(refresh));
+    }
+
+    /// Changes the title of the page showing `widget`, if it's still open.
+    pub fn retitle_page(&self, widget: gtk::Widget, title: &str) {
+        let mut nav = self.nav.borrow_mut();
+        let Some(p) = nav.iter_mut().find(|p| p.widget == widget) else {
+            return;
+        };
+        p.title = title.to_string();
+        drop(nav);
+        self.update_header();
     }
 
     /// Whether there's a page to go back to (the Back button is showing).
@@ -1483,6 +1502,48 @@ impl App {
                 let base = a.load_instance_info(&api).await;
                 a.connect_stream(base, generation);
             });
+        }
+    }
+
+    pub fn register_profile(&self, view: &Rc<pages::ProfileView>) {
+        let mut profiles = self.profiles.borrow_mut();
+        profiles.retain(|w| w.strong_count() > 0);
+        profiles.push(Rc::downgrade(view));
+    }
+
+    /// Called with the server's copy of the user's account after they
+    /// changed their profile (`update_credentials`), while account
+    /// `generation` was active: everything showing it updates without a
+    /// manual refresh (#43).
+    pub fn profile_saved(self: &Rc<Self>, v: &Value, generation: u32) {
+        if self.generation() != generation {
+            return;
+        }
+        let me = model::Account::from_json(v);
+        {
+            // The account menu shows the stored name and avatar.
+            let mut c = self.config.borrow_mut();
+            let active = c.active;
+            if let Some(x) = c.accounts.get_mut(active).filter(|x| x.id == me.id) {
+                x.display_name = me.name().to_string();
+                x.avatar = me.avatar.clone();
+                x.acct = me.acct.clone();
+                c.save();
+            }
+        }
+        self.rebuild_account_menu();
+        let profiles: Vec<_> = self
+            .profiles
+            .borrow()
+            .iter()
+            .filter_map(|w| w.upgrade())
+            .filter(|p| p.shows(&me.id))
+            .collect();
+        *self.me.borrow_mut() = Some(me.clone());
+        // Its posts show the name and avatar too.
+        for p in profiles {
+            p.show(&me);
+            p.reload_posts();
         }
     }
 

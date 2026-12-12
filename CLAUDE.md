@@ -53,6 +53,11 @@ FediGoo: a Mastodon desktop client in Rust with GTK 4 (X11, optionally Wayland).
   Search (`SearchPage`) has an All/Accounts/Hashtags/Posts selector (the `tabs` helper,
   as Explore): All asks `/api/v2/search` for `SEARCH_ALL_LIMIT` of each kind, a single
   kind pages by `offset` with "Load more"; the query is the pure, tested `search_params`.
+  A profile page is a `ProfileView`: its header (`profile_info`) sits in a box that
+  `show` rebuilds, above tabs that stay. Reload fetches the account again as well as
+  its posts. After the user changes their own profile (Edit profile, avatar, header),
+  call `App::profile_saved` with the server's answer: it updates `App::me`, the stored
+  name and avatar for the account menu, and every open profile of the user (#43).
 - `src/ui/followed_tags.rs`: the Followed hashtags page, a `ColumnView` (not a
   `Timeline`) over a `gio::ListStore` of `glib::BoxedAnyObject` rows, sorted by the
   pure, tested `by_name`/`by_people` through column-header sorters (default: people,

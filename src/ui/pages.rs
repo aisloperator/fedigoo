@@ -905,10 +905,100 @@ pub fn open_profile_id(app: &Rc<App>, id: &str) {
     });
 }
 
+/// An open profile page, so it can show the account as the server has it now:
+/// on Reload, and after the user edits their own profile (#43).
+pub struct ProfileView {
+    app: Rc<App>,
+    id: String,
+    /// Holds what `profile_info` built; the tabs below it stay.
+    info: gtk::Box,
+    tl: Rc<Timeline>,
+}
+
+impl ProfileView {
+    pub fn shows(&self, id: &str) -> bool {
+        self.id == id
+    }
+
+    /// Rebuilds the header from `acc`, keeping the selected tab.
+    pub fn show(&self, acc: &Account) {
+        while let Some(c) = self.info.first_child() {
+            self.info.remove(&c);
+        }
+        profile_info(&self.app, &self.info, acc);
+        self.app.retitle_page(self.tl.widget(), acc.name());
+    }
+
+    /// Fetches the account again and reloads its posts, which show its
+    /// name and avatar too.
+    pub fn reload(self: &Rc<Self>) {
+        let api = self.app.api();
+        let generation = self.app.generation();
+        let path = format!("/api/v1/accounts/{}", self.id);
+        let me = Rc::downgrade(self);
+        self.app.spawn(async move {
+            let v = api.get(&path, &[]).await?;
+            if let Some(view) = me.upgrade()
+                && view.app.generation() == generation
+            {
+                view.show(&Account::from_json(&v));
+            }
+            Ok(())
+        });
+        self.tl.reload();
+    }
+
+    pub fn reload_posts(&self) {
+        self.tl.reload();
+    }
+}
+
 pub fn open_profile(app: &Rc<App>, acc: Account) {
     let header = header_box();
     header.add_css_class("profile-header");
+    let info = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    profile_info(app, &info, &acc);
+    header.append(&info);
 
+    let id = acc.id.clone();
+    let source_for = move |i: usize| {
+        let p = format!("/api/v1/accounts/{id}/statuses");
+        match i {
+            0 => Source::statuses(&p, &[("exclude_replies", "true")]),
+            1 => Source::statuses(&p, &[]),
+            2 => Source::statuses(&p, &[("only_media", "true")]),
+            _ => Source::statuses(&p, &[("pinned", "true")]),
+        }
+    };
+    let tl_slot: Rc<std::cell::RefCell<Weak<Timeline>>> = Rc::default();
+    let slot = tl_slot.clone();
+    let sf = source_for.clone();
+    header.append(&tabs(
+        &["Posts", "Posts & replies", "Media", "Pinned"],
+        move |i| {
+            if let Some(tl) = slot.borrow().upgrade() {
+                tl.set_source(sf(i));
+            }
+        },
+    ));
+
+    let tl = Timeline::new(app, source_for(0), Some(header.upcast()));
+    *tl_slot.borrow_mut() = Rc::downgrade(&tl);
+    let view = Rc::new(ProfileView {
+        app: app.clone(),
+        id: acc.id.clone(),
+        info,
+        tl: tl.clone(),
+    });
+    app.register_profile(&view);
+    let title = acc.name().to_string();
+    // The refresh closure keeps the view alive as long as the page.
+    app.push_timeline_with_refresh(&title, tl, Rc::new(move || view.reload()));
+}
+
+/// Fills `header` with an account's banner, names, actions, bio, fields and
+/// counts.
+fn profile_info(app: &Rc<App>, header: &gtk::Box, acc: &Account) {
     if !acc.header.is_empty() && !acc.header.ends_with("missing.png") {
         let banner = gtk::Picture::new();
         banner.set_content_fit(gtk::ContentFit::Cover);
@@ -1049,28 +1139,6 @@ pub fn open_profile(app: &Rc<App>, acc: Account) {
     }
     header.append(&stats);
 
-    let id = acc.id.clone();
-    let source_for = move |i: usize| {
-        let p = format!("/api/v1/accounts/{id}/statuses");
-        match i {
-            0 => Source::statuses(&p, &[("exclude_replies", "true")]),
-            1 => Source::statuses(&p, &[]),
-            2 => Source::statuses(&p, &[("only_media", "true")]),
-            _ => Source::statuses(&p, &[("pinned", "true")]),
-        }
-    };
-    let tl_slot: Rc<std::cell::RefCell<Weak<Timeline>>> = Rc::default();
-    let slot = tl_slot.clone();
-    let sf = source_for.clone();
-    header.append(&tabs(
-        &["Posts", "Posts & replies", "Media", "Pinned"],
-        move |i| {
-            if let Some(tl) = slot.borrow().upgrade() {
-                tl.set_source(sf(i));
-            }
-        },
-    ));
-
     let mine = acc.id == app.my_id()
         || app
             .config
@@ -1102,11 +1170,6 @@ pub fn open_profile(app: &Rc<App>, acc: Account) {
             }
         });
     }
-
-    let tl = Timeline::new(app, source_for(0), Some(header.upcast()));
-    *tl_slot.borrow_mut() = Rc::downgrade(&tl);
-    let title = acc.name().to_string();
-    app.push_timeline(&title, tl);
 }
 
 fn fill_profile_actions(app: &Rc<App>, b: &gtk::Box, acc: &Account, rel: &Relationship) {
@@ -1721,9 +1784,7 @@ pub fn edit_profile(app: &Rc<App>) {
                     let open = win.upgrade().filter(|w| w.is_visible());
                     match res {
                         Ok(v) => {
-                            if a3.generation() == generation {
-                                *a3.me.borrow_mut() = Some(Account::from_json(&v.json));
-                            }
+                            a3.profile_saved(&v.json, generation);
                             if let Some(w) = open {
                                 w.close();
                             }
@@ -1763,6 +1824,7 @@ fn upload_profile_image(app: &Rc<App>, field: &'static str, parent: Option<gtk::
         .build();
     let a = app.clone();
     let parent = parent.unwrap_or_else(|| app.window.clone().upcast());
+    let generation = app.generation();
     app.spawn(async move {
         let Ok(file) = dlg.open_future(Some(&parent)).await else {
             return Ok(());
@@ -1788,7 +1850,7 @@ fn upload_profile_image(app: &Rc<App>, field: &'static str, parent: Option<gtk::
                 Body::Multipart(mp),
             )
             .await?;
-        *a.me.borrow_mut() = Some(Account::from_json(&v.json));
+        a.profile_saved(&v.json, generation);
         a.toast(if field == "avatar" {
             "Avatar updated"
         } else {
