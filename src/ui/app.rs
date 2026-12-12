@@ -1557,9 +1557,16 @@ impl App {
     /// edited, so open views show it without a manual refresh.
     pub fn status_posted(&self, v: &Value) {
         let st = Status::from_json(v);
-        // Edits: update the post wherever a timeline shows it.
+        // Edits: update the post wherever a timeline shows it. New posts:
+        // add them to the timelines that list them (#44). The author is the
+        // user.
+        let me = st.account.id.clone();
         for tl in self.live_timelines() {
-            tl.on_stream("status.update", v);
+            if st.edited_at.is_some() {
+                tl.on_stream("status.update", v);
+            } else {
+                tl.own_post(v, &me);
+            }
         }
         // Replies and edits: reload any open thread they belong to.
         let threads: Vec<_> = self

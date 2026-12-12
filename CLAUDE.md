@@ -115,7 +115,11 @@ FediGoo: a Mastodon desktop client in Rust with GTK 4 (X11, optionally Wayland).
   bail if stale.
 - After the user posts or edits, the composer calls `App::status_posted` with the
   server's copy: open threads containing the parent (or the post) reload and scroll to
-  it (`pages::ThreadView`), and timelines update edited rows. Don't make views poll.
+  it (`pages::ThreadView`), and timelines update edited rows (a post with
+  `edited_at`) or add a new post at the top where the server would list it (the
+  pure, tested `Source::shows_own_post`: Home, own profile tabs, Local/Federated,
+  hashtags; a new direct message reloads Private mentions) (#44). Don't make views
+  poll.
 - Posting must never leave the composer stuck or silent. While waiting, the status row
   under the form shows progress, says so after `STALL_AFTER`, and has Cancel (Esc or
   closing the window also cancels a post, keeping the text). Only the form goes

@@ -67,6 +67,41 @@ impl Source {
         }
     }
 
+    /// Whether the user's own new post `st` belongs in this timeline, as the
+    /// server would list it, so it can show at once after posting: the stream
+    /// only covers Home, and may be off (#44).
+    pub fn shows_own_post(&self, st: &Status, my_id: &str) -> bool {
+        let Source::Statuses(path, query) = self else {
+            return false;
+        };
+        let set = |k: &str| query.iter().any(|(qk, v)| qk == k && v == "true");
+        let public = st.visibility == "public";
+        let media_ok = !set("only_media") || !st.media.is_empty();
+        if path == "/api/v1/timelines/home" {
+            return st.visibility != "direct";
+        }
+        if path == "/api/v1/timelines/public" {
+            return public && !set("remote") && media_ok;
+        }
+        if let Some(tag) = path.strip_prefix("/api/v1/timelines/tag/") {
+            return public
+                && st
+                    .tags
+                    .iter()
+                    .any(|t| crate::api::escape(t).eq_ignore_ascii_case(tag));
+        }
+        if *path == format!("/api/v1/accounts/{my_id}/statuses") {
+            // Without replies still lists replies to oneself (threads).
+            let reply_to_other =
+                st.in_reply_to_id.is_some() && st.in_reply_to_account_id.as_deref() != Some(my_id);
+            return st.visibility != "direct"
+                && !set("pinned")
+                && media_ok
+                && !(set("exclude_replies") && reply_to_other);
+        }
+        false
+    }
+
     /// Whether a streamed item of `event` belongs in this timeline.
     fn accepts(&self, event: &str, item: &Value) -> bool {
         match (self, event) {
@@ -432,7 +467,27 @@ impl Timeline {
             }
             return;
         }
-        if !self.source.borrow().accepts(event, item) || self.loading.get() {
+        if self.source.borrow().accepts(event, item) {
+            self.add_new(item);
+        }
+    }
+
+    /// Shows the user's own new post (the server's copy, `item`) if this
+    /// timeline lists it; a new direct message reloads Private mentions.
+    pub fn own_post(&self, item: &Value, my_id: &str) {
+        let st = Status::from_json(item);
+        let source = self.source.borrow().clone();
+        if source.shows_own_post(&st, my_id) {
+            self.add_new(item);
+        } else if matches!(source, Source::Conversations) && st.visibility == "direct" {
+            self.reload();
+        }
+    }
+
+    /// Adds a new item at the top, or behind the "N new items" button if the
+    /// view is scrolled down or others are already waiting.
+    fn add_new(&self, item: &Value) {
+        if self.loading.get() {
             return;
         }
         let id = item["id"].str();
@@ -509,5 +564,79 @@ mod tests {
         assert!(Source::Links.single_click());
         assert!(!Source::statuses("/api/v1/trends/statuses", &[]).single_click());
         assert!(!Source::Accounts("/api/v1/mutes".into()).single_click());
+    }
+
+    #[test]
+    fn own_posts_go_where_the_server_lists_them() {
+        let me = "7";
+        let post = |vis: &str| Status {
+            id: "1".into(),
+            visibility: vis.into(),
+            ..Default::default()
+        };
+        let public = post("public");
+        let unlisted = post("unlisted");
+        let direct = post("direct");
+        let reply_to_other = Status {
+            in_reply_to_id: Some("5".into()),
+            in_reply_to_account_id: Some("9".into()),
+            ..post("public")
+        };
+        let reply_to_self = Status {
+            in_reply_to_id: Some("5".into()),
+            in_reply_to_account_id: Some(me.into()),
+            ..post("public")
+        };
+        let with_media = Status {
+            media: vec![Default::default()],
+            ..post("public")
+        };
+        let tagged = Status {
+            tags: vec!["rust".into()],
+            ..post("public")
+        };
+
+        let home = Source::statuses("/api/v1/timelines/home", &[]);
+        assert!(home.shows_own_post(&public, me));
+        assert!(home.shows_own_post(&reply_to_other, me));
+        assert!(home.shows_own_post(&post("private"), me));
+        assert!(!home.shows_own_post(&direct, me));
+
+        let p = "/api/v1/accounts/7/statuses";
+        let posts = Source::statuses(p, &[("exclude_replies", "true")]);
+        assert!(posts.shows_own_post(&public, me));
+        assert!(posts.shows_own_post(&unlisted, me));
+        assert!(posts.shows_own_post(&reply_to_self, me));
+        assert!(!posts.shows_own_post(&reply_to_other, me));
+        assert!(!posts.shows_own_post(&direct, me));
+        let all = Source::statuses(p, &[]);
+        assert!(all.shows_own_post(&reply_to_other, me));
+        let media = Source::statuses(p, &[("only_media", "true")]);
+        assert!(media.shows_own_post(&with_media, me));
+        assert!(!media.shows_own_post(&public, me));
+        let pinned = Source::statuses(p, &[("pinned", "true")]);
+        assert!(!pinned.shows_own_post(&public, me));
+        let someone_else = Source::statuses("/api/v1/accounts/8/statuses", &[]);
+        assert!(!someone_else.shows_own_post(&public, me));
+
+        let local = Source::statuses("/api/v1/timelines/public", &[("local", "true")]);
+        assert!(local.shows_own_post(&public, me));
+        assert!(!local.shows_own_post(&unlisted, me));
+        let remote = Source::statuses("/api/v1/timelines/public", &[("remote", "true")]);
+        assert!(!remote.shows_own_post(&public, me));
+
+        let tag = Source::statuses("/api/v1/timelines/tag/Rust", &[]);
+        assert!(tag.shows_own_post(&tagged, me));
+        assert!(!tag.shows_own_post(&public, me));
+        assert!(!tag.shows_own_post(
+            &Status {
+                visibility: "unlisted".into(),
+                ..tagged.clone()
+            },
+            me
+        ));
+
+        assert!(!Source::statuses("/api/v1/bookmarks", &[]).shows_own_post(&public, me));
+        assert!(!Source::Conversations.shows_own_post(&direct, me));
     }
 }
