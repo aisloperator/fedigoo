@@ -25,8 +25,8 @@ No license is given.
 - Actions: reply, boost, favorite, bookmark, edit, delete, delete & re-draft,
   pin, mute conversation, copy link or text, report
 - Composer: character counter using the instance limit, content warning,
-  visibility, language, media upload (file picker or paste) with alt text,
-  polls, and Ctrl+Enter to send; if the server is slow or down, it shows that and
+  visibility, language, media (file picker or paste) with alt text, uploaded
+  only when you post, polls, and Ctrl+Enter to send; if the server is slow or down, it shows that and
   you can cancel or try again without losing the post
 - Profiles: bio, verified fields, follow or follow request, notify on new posts,
   hide boosts, mute, block, domain block, list membership, followers and following

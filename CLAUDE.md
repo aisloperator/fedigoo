@@ -119,6 +119,12 @@ FediGoo: a Mastodon desktop client in Rust with GTK 4 (X11, optionally Wayland).
   the future, which cancels the soup request. A retry of an unchanged post reuses its
   `Idempotency-Key` (`Composer::attempt`, `Api::post_status`); changed text gets a new
   key, or the server would answer with the old post.
+- Nothing of a post goes to the server before the user presses Post (#42): attached
+  files stay in memory (`Attachment::file`) until `Composer::submit`, which uploads
+  them in order (with their alt text) and then posts. If an upload fails, nothing is
+  posted and the status row names the file and the server's reason; files already
+  uploaded keep their ids, so posting again doesn't upload them again (and the body,
+  hence the `Idempotency-Key`, stays the same).
 - Blocks and mutes hide posts at once: every post/notification widget registers itself
   with `App::track_post` (accounts from `model::status_accounts`), and after the server
   accepts a block, mute or domain block, call `App::change_hidden` to update

@@ -33,17 +33,27 @@ const DURATIONS: [(&str, i64); 8] = [
     ("7 days", 604800),
 ];
 
-/// How long posting or uploading runs before the composer says it's stalled.
+/// How long an upload or post runs before the composer says it's stalled.
 const STALL_AFTER: Duration = Duration::from_secs(15);
 
-/// An attachment in the composer: being uploaded (`task` is set), or uploaded
-/// with an id.
+/// An attachment in the composer: a local file (`file` is set), or media on
+/// the server with an id (part of the post being edited, or uploaded by an
+/// earlier Post that didn't go through). Nothing is uploaded before Post.
 struct Attachment {
     id: RefCell<Option<String>>,
+    file: RefCell<Option<LocalFile>>,
     original_alt: RefCell<String>,
     alt: gtk::Entry,
     widget: gtk::Box,
-    task: RefCell<Option<glib::JoinHandle<()>>>,
+    spinner: gtk::Spinner,
+}
+
+/// A file the user attached, kept in memory until Post uploads it.
+#[derive(Clone)]
+struct LocalFile {
+    name: String,
+    mime: String,
+    bytes: glib::Bytes,
 }
 
 struct Composer {
@@ -66,6 +76,7 @@ struct Composer {
     poll_multiple: gtk::CheckButton,
     reply_to: Option<String>,
     edit_id: Option<String>,
+    /// Files the post being sent still has to upload before the post itself.
     uploading: Cell<u32>,
     /// Everything but the status row, which must stay usable during a post.
     form: gtk::Box,
@@ -73,9 +84,9 @@ struct Composer {
     status_spinner: gtk::Spinner,
     status_label: gtk::Label,
     status_cancel: gtk::Button,
-    /// The post being sent. Aborting it cancels the request.
+    /// The post being sent, with its uploads. Aborting it cancels the request.
     post_task: RefCell<Option<glib::JoinHandle<()>>>,
-    /// The result of the last attempt or upload: (text, is it an error).
+    /// The result of the last attempt: (text, is it an error).
     message: RefCell<Option<(String, bool)>>,
     stalled: Cell<bool>,
     stall_watch: Cell<u32>,
@@ -84,15 +95,16 @@ struct Composer {
     attempt: RefCell<Option<(String, String)>>,
 }
 
-/// What the status row says while the composer is waiting for the server.
-fn busy_text(posting: bool, editing: bool, uploads: u32, stalled: bool, host: &str) -> String {
-    match (posting, stalled) {
-        (true, true) => format!("Still waiting for {host}. It may be slow or down."),
-        (true, false) if editing => "Saving…".into(),
-        (true, false) => "Posting…".into(),
-        (false, true) => format!("Still uploading to {host}. It may be slow or down."),
-        (false, false) if uploads == 1 => "Uploading 1 file…".into(),
-        (false, false) => format!("Uploading {uploads} files…"),
+/// What the status row says while a post is being sent: first its `uploads`
+/// files still to upload, then the post itself.
+fn busy_text(editing: bool, uploads: u32, stalled: bool, host: &str) -> String {
+    match (uploads, stalled) {
+        (0, true) => format!("Still waiting for {host}. It may be slow or down."),
+        (0, false) if editing => "Saving…".into(),
+        (0, false) => "Posting…".into(),
+        (_, true) => format!("Still uploading to {host}. It may be slow or down."),
+        (1, false) => "Uploading 1 file…".into(),
+        (n, false) => format!("Uploading {n} files…"),
     }
 }
 
@@ -440,26 +452,25 @@ pub fn open(app: &Rc<App>, mode: Mode) {
                     None => clip.read_texture_future().await.ok().flatten(),
                 };
                 if let (Some(t), Some(c)) = (texture, cw.upgrade()) {
-                    c.add_upload(
-                        "pasted.png".into(),
-                        "image/png".into(),
-                        t.save_to_png_bytes(),
-                    );
+                    c.add_file(LocalFile {
+                        name: "pasted.png".into(),
+                        mime: "image/png".into(),
+                        bytes: t.save_to_png_bytes(),
+                    });
                 }
             });
         }
     });
     // The window's handler owns the composer, so it lives as long as the
     // window does; the handlers are dropped when the window is destroyed.
-    // Closing during a post only cancels it, keeping the text to retry or
-    // copy; closing during uploads stops them.
+    // Closing during a post (or its uploads) only cancels it, keeping the
+    // text and attachments to retry or copy.
     let keep = c.clone();
     win.connect_close_request(move |_| {
         if keep.post_task.borrow().is_some() {
             keep.cancel();
             return glib::Propagation::Stop;
         }
-        keep.cancel_uploads();
         glib::Propagation::Proceed
     });
     let w = Rc::downgrade(&c);
@@ -532,8 +543,7 @@ impl Composer {
         } else {
             self.counter.remove_css_class("error");
         }
-        self.post_btn
-            .set_sensitive(left >= 0 && self.uploading.get() == 0);
+        self.post_btn.set_sensitive(left >= 0);
     }
 
     fn add_poll_option(self: &Rc<Self>, initial: &str) {
@@ -599,6 +609,7 @@ impl Composer {
         let spinner = gtk::Spinner::new();
         spinner.set_halign(gtk::Align::Center);
         spinner.set_valign(gtk::Align::Center);
+        spinner.set_visible(false);
         overlay.add_overlay(&spinner);
         let rm = gtk::Button::from_icon_name("window-close-symbolic");
         rm.add_css_class("osd");
@@ -615,10 +626,11 @@ impl Composer {
         widget.append(&alt);
         let att = Rc::new(Attachment {
             id: RefCell::new(None),
+            file: RefCell::new(None),
             original_alt: RefCell::new(alt_text.to_string()),
             alt,
             widget: widget.clone(),
-            task: RefCell::new(None),
+            spinner,
         });
         let w = Rc::downgrade(self);
         let aw = Rc::downgrade(&att);
@@ -633,12 +645,9 @@ impl Composer {
         att
     }
 
-    /// Takes an attachment out of the post, stopping its upload if any.
+    /// Takes an attachment out of the post. (The form is insensitive while
+    /// a post is being sent, so this never races with its upload.)
     fn remove_attachment(&self, att: &Rc<Attachment>) {
-        if let Some(task) = att.task.take() {
-            task.abort();
-            self.uploading.set(self.uploading.get() - 1);
-        }
         self.attachments
             .borrow_mut()
             .retain(|x| !Rc::ptr_eq(x, att));
@@ -648,27 +657,26 @@ impl Composer {
         self.sync_status();
     }
 
-    fn cancel_uploads(&self) {
-        let uploading: Vec<Rc<Attachment>> = self
-            .attachments
-            .borrow()
-            .iter()
-            .filter(|a| a.task.borrow().is_some())
-            .cloned()
-            .collect();
-        for att in &uploading {
-            self.remove_attachment(att);
+    /// Ends the upload stage of a post, stopping the tiles' spinners.
+    fn stop_uploads(&self) {
+        self.uploading.set(0);
+        for a in self.attachments.borrow().iter() {
+            a.spinner.stop();
+            a.spinner.set_visible(false);
         }
     }
 
     /// Stops what the composer is waiting for. The composer's content stays.
     fn cancel(&self) {
         let Some(task) = self.post_task.take() else {
-            self.cancel_uploads();
             return;
         };
         task.abort();
-        let text = if self.edit_id.is_some() {
+        let uploading = self.uploading.get() > 0;
+        self.stop_uploads();
+        let text = if uploading {
+            "Canceled. Nothing was posted."
+        } else if self.edit_id.is_some() {
             "Canceled. The server may already have received the change."
         } else {
             "Canceled. If the server already received this post, it will appear \
@@ -704,15 +712,12 @@ impl Composer {
 
     /// Shows what's in progress, or else the last result, under the form.
     fn sync_status(&self) {
-        let posting = self.post_task.borrow().is_some();
-        let uploads = self.uploading.get();
-        let busy = posting || uploads > 0;
+        let busy = self.post_task.borrow().is_some();
         let (text, is_error) = if busy {
             let host = self.app.api().host;
             let text = busy_text(
-                posting,
                 self.edit_id.is_some(),
-                uploads,
+                self.uploading.get(),
                 self.stalled.get(),
                 &host,
             );
@@ -795,7 +800,7 @@ impl Composer {
                         let mime = gio::content_type_get_mime_type(&ctype)
                             .map(|m| m.to_string())
                             .unwrap_or_else(|| "application/octet-stream".into());
-                        c.add_upload(name, mime, bytes);
+                        c.add_file(LocalFile { name, mime, bytes });
                     }
                     Err(e) => c.app.toast(&e.to_string()),
                 }
@@ -803,52 +808,21 @@ impl Composer {
         });
     }
 
-    fn add_upload(self: &Rc<Self>, name: String, mime: String, bytes: glib::Bytes) {
+    /// Adds a local file to the post. It's uploaded only when the user posts.
+    fn add_file(self: &Rc<Self>, file: LocalFile) {
         let att = self.attachment_tile("");
-        let overlay = att.widget.first_child().and_downcast::<gtk::Overlay>();
-        let pic = overlay
-            .as_ref()
-            .and_then(|o| o.child())
-            .and_downcast::<gtk::Picture>();
-        if let (Some(p), Ok(t)) = (&pic, crate::image::texture_from_bytes(&bytes)) {
+        if let (Some(p), Ok(t)) = (
+            att.widget
+                .first_child()
+                .and_downcast::<gtk::Overlay>()
+                .and_then(|o| o.child())
+                .and_downcast::<gtk::Picture>(),
+            crate::image::texture_from_bytes(&file.bytes),
+        ) {
             p.set_paintable(Some(&t));
         }
-        let spinner = overlay
-            .as_ref()
-            .and_then(|o| o.last_child())
-            .and_then(|w| w.prev_sibling())
-            .and_downcast::<gtk::Spinner>();
-        if let Some(s) = &spinner {
-            s.start();
-        }
-        self.uploading.set(self.uploading.get() + 1);
+        *att.file.borrow_mut() = Some(file);
         *self.message.borrow_mut() = None;
-        self.update_counter();
-        let api = self.app.api();
-        let w = Rc::downgrade(self);
-        let tile = att.clone();
-        let task = glib::spawn_future_local(async move {
-            let res = api.upload_media(&name, &mime, &bytes, "").await;
-            if let Some(s) = &spinner {
-                s.stop();
-                s.set_visible(false);
-            }
-            let Some(c) = w.upgrade() else { return };
-            tile.task.take();
-            c.uploading.set(c.uploading.get() - 1);
-            match res {
-                Ok(v) => *tile.id.borrow_mut() = Some(v["id"].str().to_string()),
-                Err(e) => {
-                    *c.message.borrow_mut() = Some((format!("Couldn't upload {name}: {e}"), true));
-                    c.remove_attachment(&tile);
-                }
-            }
-            c.watch_for_stall();
-            c.update_counter();
-            c.sync_status();
-        });
-        *att.task.borrow_mut() = Some(task);
-        self.watch_for_stall();
         self.sync_status();
     }
 
@@ -898,6 +872,118 @@ impl Composer {
             self.app.toast("A poll needs at least two options");
             return;
         }
+
+        *self.message.borrow_mut() = None;
+        self.post_btn.set_sensitive(false);
+        self.form.set_sensitive(false);
+        let uploads = attachments
+            .iter()
+            .filter(|a| a.file.borrow().is_some())
+            .count();
+        self.uploading.set(uploads as u32);
+        let api = self.app.api();
+        let edit_id = self.edit_id.clone();
+        let w = Rc::downgrade(self);
+        let task = glib::spawn_future_local(async move {
+            // Upload the attached files first, in order, with their alt text.
+            // If one fails, nothing is posted; the ones already uploaded keep
+            // their ids, so posting again doesn't upload them again.
+            for att in &attachments {
+                let Some(file) = att.file.borrow().clone() else {
+                    continue;
+                };
+                let alt = att.alt.text().to_string();
+                att.spinner.set_visible(true);
+                att.spinner.start();
+                if let Some(c) = w.upgrade() {
+                    c.watch_for_stall();
+                    c.sync_status();
+                }
+                let res = api
+                    .upload_media(&file.name, &file.mime, &file.bytes, &alt)
+                    .await;
+                att.spinner.stop();
+                att.spinner.set_visible(false);
+                let Some(c) = w.upgrade() else { return };
+                match res {
+                    Ok(v) => {
+                        *att.id.borrow_mut() = Some(v["id"].str().to_string());
+                        *att.file.borrow_mut() = None;
+                        *att.original_alt.borrow_mut() = alt;
+                        c.uploading.set(c.uploading.get().saturating_sub(1));
+                    }
+                    Err(e) => {
+                        c.post_task.take();
+                        c.stop_uploads();
+                        *c.message.borrow_mut() = Some((
+                            format!("Couldn't upload {}: {e}. Nothing was posted.", file.name),
+                            true,
+                        ));
+                        c.finish_post();
+                        return;
+                    }
+                }
+            }
+            let Some(c) = w.upgrade() else { return };
+            let (body, alt_updates) = c.post_body(text, poll_opts, &attachments);
+            let body_text = body.to_string();
+            let key = match &*c.attempt.borrow() {
+                Some((last, key)) if *last == body_text => key.clone(),
+                _ => glib::uuid_string_random().to_string(),
+            };
+            *c.attempt.borrow_mut() = Some((body_text, key.clone()));
+            c.watch_for_stall();
+            c.sync_status();
+            drop(c);
+
+            let res = async {
+                if edit_id.is_none() {
+                    for (id, alt) in &alt_updates {
+                        api.put(
+                            &format!("/api/v1/media/{id}"),
+                            obj([("description", alt.as_str().into())]),
+                        )
+                        .await?;
+                    }
+                }
+                match &edit_id {
+                    Some(id) => api.put(&format!("/api/v1/statuses/{id}"), body).await,
+                    None => api.post_status(body, &key).await,
+                }
+            }
+            .await;
+            let Some(c) = w.upgrade() else { return };
+            c.post_task.take();
+            match res {
+                Ok(v) => {
+                    c.app.status_posted(&v);
+                    c.app.toast(if edit_id.is_some() {
+                        "Post updated"
+                    } else {
+                        "Posted"
+                    });
+                    c.win.close();
+                }
+                Err(e) => {
+                    let verb = if edit_id.is_some() { "save" } else { "post" };
+                    *c.message.borrow_mut() = Some((format!("Couldn't {verb}: {e}"), true));
+                    c.finish_post();
+                }
+            }
+        });
+        *self.post_task.borrow_mut() = Some(task);
+        self.watch_for_stall();
+        self.sync_status();
+    }
+
+    /// The post's request body, once every attachment has an id, and the alt
+    /// texts changed since upload (sent separately for a new post).
+    fn post_body(
+        &self,
+        text: String,
+        poll_opts: Vec<String>,
+        attachments: &[Rc<Attachment>],
+    ) -> (Value, Vec<(String, String)>) {
         let mut body = obj([("status", text.into())]);
         if self.edit_id.is_none() {
             body.set(
@@ -974,59 +1060,7 @@ impl Composer {
                     .into(),
             );
         }
-
-        let body_text = body.to_string();
-        let key = match &*self.attempt.borrow() {
-            Some((last, key)) if *last == body_text => key.clone(),
-            _ => glib::uuid_string_random().to_string(),
-        };
-        *self.attempt.borrow_mut() = Some((body_text, key.clone()));
-
-        *self.message.borrow_mut() = None;
-        self.post_btn.set_sensitive(false);
-        self.form.set_sensitive(false);
-        let api = self.app.api();
-        let edit_id = self.edit_id.clone();
-        let w = Rc::downgrade(self);
-        let task = glib::spawn_future_local(async move {
-            let res = async {
-                if edit_id.is_none() {
-                    for (id, alt) in &alt_updates {
-                        api.put(
-                            &format!("/api/v1/media/{id}"),
-                            obj([("description", alt.as_str().into())]),
-                        )
-                        .await?;
-                    }
-                }
-                match &edit_id {
-                    Some(id) => api.put(&format!("/api/v1/statuses/{id}"), body).await,
-                    None => api.post_status(body, &key).await,
-                }
-            }
-            .await;
-            let Some(c) = w.upgrade() else { return };
-            c.post_task.take();
-            match res {
-                Ok(v) => {
-                    c.app.status_posted(&v);
-                    c.app.toast(if edit_id.is_some() {
-                        "Post updated"
-                    } else {
-                        "Posted"
-                    });
-                    c.win.close();
-                }
-                Err(e) => {
-                    let verb = if edit_id.is_some() { "save" } else { "post" };
-                    *c.message.borrow_mut() = Some((format!("Couldn't {verb}: {e}"), true));
-                    c.finish_post();
-                }
-            }
-        });
-        *self.post_task.borrow_mut() = Some(task);
-        self.watch_for_stall();
-        self.sync_status();
+        (body, alt_updates)
     }
 }
 
@@ -1057,16 +1091,16 @@ mod tests {
     #[test]
     fn busy_texts() {
         let h = "mastodon.social";
-        assert_eq!(busy_text(true, false, 0, false, h), "Posting…");
-        assert_eq!(busy_text(true, true, 0, false, h), "Saving…");
-        assert_eq!(busy_text(false, false, 1, false, h), "Uploading 1 file…");
-        assert_eq!(busy_text(false, false, 3, false, h), "Uploading 3 files…");
+        assert_eq!(busy_text(false, 0, false, h), "Posting…");
+        assert_eq!(busy_text(true, 0, false, h), "Saving…");
+        assert_eq!(busy_text(false, 1, false, h), "Uploading 1 file…");
+        assert_eq!(busy_text(true, 3, false, h), "Uploading 3 files…");
         assert_eq!(
-            busy_text(true, false, 0, true, h),
+            busy_text(false, 0, true, h),
             "Still waiting for mastodon.social. It may be slow or down."
         );
         assert_eq!(
-            busy_text(false, false, 2, true, h),
+            busy_text(false, 2, true, h),
             "Still uploading to mastodon.social. It may be slow or down."
         );
     }
